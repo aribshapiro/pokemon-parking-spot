@@ -1,0 +1,507 @@
+// ============================================================
+//  WHERE DID I PARK? — v3.3
+//  A Scriptable widget that remembers your parking spot
+//  number and shows it as a Pokémon trading card.
+//
+//  v3.3: Pokémon with two types show both type bubbles,
+//  each in its own color. The background is a tint of the
+//  primary type.
+//  v3.2: the whole widget is the light type-colored tint
+//  that used to sit behind the artwork.
+//  v3.1: no red frame. The cream card fills the whole
+//  widget, and iOS rounds its corners.
+//  v3.0: no more location. Tap the widget and it asks for
+//  your spot number, then the card updates. No maps, no
+//  location permission.
+//  v2.2.5: 2x2 card has a thicker, even red frame and the art
+//  is centered between the header and the footer.
+//  v2.2.4: the 2x2 card fits iOS's rounded widget corners.
+//  v2.2.3: the card renders at 3x so it's sharp.
+//
+//  Your parking spot number IS a Pokédex number: spot 25
+//  shows Pikachu (#0025), spot 151 shows Mew (#0151).
+//  Spot numbers above 1025 wrap around the Pokédex.
+//
+//  HOW IT WORKS
+//  - TAP the widget (or run the script in Scriptable): it
+//    asks for your spot number and saves it.
+//  - The widget shows your spot's Pokémon card.
+//
+//  SETUP
+//  1. Paste this whole file into your Scriptable script
+//     (replace the old version). Keep the script's name the
+//     same as the one the widget points to.
+//  2. Add a Scriptable widget (small, medium, or large) and
+//     pick this script. Set "When Interacting" to
+//     "Run Script", or leave it as is: the widget's tap link
+//     runs the script either way.
+//
+//  Pokémon data: PokeAPI (pokeapi.co) for the name and type,
+//  official artwork from PokeAPI's sprite repo. No key needed.
+// ============================================================
+
+// ---------- Config ----------
+// 2x2 card layout, in widget points (a 2x2 is about 170pt).
+// Space between the widget's edge and the text. Raise it if
+// the text feels close to the rounded corners.
+const SMALL_PADDING = 13;
+// ----------------------------
+
+const FM = FileManager.local();
+const DIR = FM.documentsDirectory();
+const SPOT_PATH = FM.joinPath(DIR, "parked-spot.json");
+
+// Bump this when the card design changes so old cached
+// cards aren't reused.
+const CARD_VERSION = "v9";
+const SMALL_PT = 170;
+
+// ---------- Storage ----------
+
+function loadSpot() {
+  try {
+    if (!FM.fileExists(SPOT_PATH)) return null;
+    const spot = JSON.parse(FM.readString(SPOT_PATH));
+    if (typeof spot.spotNum !== "number") return null;
+    return spot;
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveSpot(spot) {
+  FM.writeString(SPOT_PATH, JSON.stringify(spot));
+  // Cached cards belong to the previous spot.
+  try {
+    for (const name of FM.listContents(DIR)) {
+      if (name.startsWith("pokemon-card-")) FM.remove(FM.joinPath(DIR, name));
+    }
+  } catch (e) {}
+}
+
+// Tapping the widget opens this URL, which runs this script
+// in Scriptable, which asks for the spot number.
+function runSelfURL() {
+  return "scriptable:///run/" + encodeURIComponent(Script.name());
+}
+
+// ---------- Pokémon by parking spot ----------
+const POKEDEX_MAX = 1025;
+
+const TYPE_COLORS = {
+  normal: "#A8A77A", fire: "#EE8130", water: "#6390F0",
+  electric: "#F7D02C", grass: "#7AC74C", ice: "#96D9D6",
+  fighting: "#C22E28", poison: "#A33EA1", ground: "#E2BF65",
+  flying: "#A98FF3", psychic: "#F95587", bug: "#A6B91A",
+  rock: "#B6A136", ghost: "#735797", dragon: "#6F35FC",
+  dark: "#705746", steel: "#B7B7CE", fairy: "#D685AD",
+};
+
+function dexNumForSpot(n) {
+  return ((n - 1) % POKEDEX_MAX) + 1;
+}
+
+function formatPokeName(name) {
+  return name.split("-").map(function (w) {
+    return w.charAt(0).toUpperCase() + w.slice(1);
+  }).join(" ");
+}
+
+async function fetchPokemon(dexNum) {
+  try {
+    const req = new Request("https://pokeapi.co/api/v2/pokemon/" + dexNum);
+    const data = await req.loadJSON();
+    // All types in slot order (primary first), e.g.
+    // ["rock", "flying"].
+    const types = (data.types || []).slice()
+      .sort(function (a, b) { return a.slot - b.slot; })
+      .map(function (t) { return t.type.name; });
+    return { name: data.name ? formatPokeName(data.name) : null, types: types };
+  } catch (e) {
+    return { name: null, types: [] };
+  }
+}
+
+// The spot's types, primary first. Older saves only stored
+// the primary type.
+function spotTypes(spot) {
+  if (Array.isArray(spot.pokeTypes)) return spot.pokeTypes;
+  return spot.pokeType ? [spot.pokeType] : [];
+}
+
+function pokemonArtURL(dexNum) {
+  return "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/official-artwork/" + dexNum + ".png";
+}
+
+// Official artwork, fetched once and cached on disk.
+async function pokemonArtImage(dexNum) {
+  const cachePath = FM.joinPath(DIR, "pokemon-art-" + dexNum + ".png");
+  if (FM.fileExists(cachePath)) {
+    const cached = FM.readImage(cachePath);
+    if (cached) return cached;
+  }
+  try {
+    const req = new Request(pokemonArtURL(dexNum));
+    const img = await req.loadImage();
+    if (img) {
+      try { FM.writeImage(cachePath, img); } catch (e) {}
+      return img;
+    }
+  } catch (e) {}
+  return null;
+}
+
+// ---------- Trading-card rendering ----------
+
+function hexToRgb(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+// Mixes a hex color toward white: f = 0 keeps the color,
+// f = 1 is pure white.
+function mixHex(hex, f) {
+  const c = hexToRgb(hex);
+  const m = c.map(function (v) { return Math.round(v + (255 - v) * f); });
+  return "#" + m.map(function (v) { return v.toString(16).padStart(2, "0"); }).join("");
+}
+
+function fillRoundedRect(ctx, x, y, w, h, r, color) {
+  ctx.setFillColor(color);
+  ctx.fillRect(new Rect(x + r, y, w - 2 * r, h));
+  ctx.fillRect(new Rect(x, y + r, w, h - 2 * r));
+  ctx.fillEllipse(new Rect(x, y, 2 * r, 2 * r));
+  ctx.fillEllipse(new Rect(x + w - 2 * r, y, 2 * r, 2 * r));
+  ctx.fillEllipse(new Rect(x, y + h - 2 * r, 2 * r, 2 * r));
+  ctx.fillEllipse(new Rect(x + w - 2 * r, y + h - 2 * r, 2 * r, 2 * r));
+}
+
+// Rough width of a bold all-caps string at a given font size.
+function estCapsWidth(text, fontSize) {
+  return text.length * fontSize * 0.68;
+}
+
+function drawCenteredText(ctx, x, y, w, h, text, font, fontSize, color) {
+  ctx.setFont(font);
+  ctx.setTextColor(color);
+  ctx.setTextAlignedCenter();
+  const ty = y + (h - fontSize) / 2 - 1;
+  ctx.drawTextInRect(text, new Rect(x, ty, w, fontSize + 4));
+}
+
+// Width of one type bubble.
+function pillWidth(type, pillFont) {
+  return Math.round(estCapsWidth(type.toUpperCase(), pillFont) + pillFont * 1.4);
+}
+
+// Total width of all the type bubbles side by side.
+function pillsWidth(types, pillFont, pillGap) {
+  if (!types.length) return 0;
+  let w = 0;
+  for (const t of types) w += pillWidth(t, pillFont);
+  return w + pillGap * (types.length - 1);
+}
+
+// Draws the type bubbles left to right, each in its own type
+// color. Returns the total width drawn.
+function drawTypePills(ctx, x, y, types, pillH, pillFont, pillGap) {
+  let cx = x;
+  for (const t of types) {
+    const pw = pillWidth(t, pillFont);
+    fillRoundedRect(ctx, cx, y, pw, pillH, pillH / 2, new Color(TYPE_COLORS[t] || "#888888"));
+    drawCenteredText(ctx, cx, y, pw, pillH, t.toUpperCase(),
+      Font.boldSystemFont(pillFont), pillFont, Color.white());
+    cx += pw + pillGap;
+  }
+  return pillsWidth(types, pillFont, pillGap);
+}
+
+// The background fills the whole widget (iOS rounds the
+// corners): a light tint of the Pokémon's type color.
+// Returns the inner content rect.
+function drawCardFrame(ctx, wPx, hPx, small, bgHex) {
+  ctx.setFillColor(new Color(bgHex));
+  ctx.fillRect(new Rect(0, 0, wPx, hPx));
+  const pad = small
+    ? Math.round(SMALL_PADDING * (wPx / SMALL_PT))
+    : Math.round(wPx * 0.05);
+  return { x: pad, y: pad, w: wPx - 2 * pad, h: hPx - 2 * pad, pad: pad };
+}
+
+// Vertical card (small + large).
+function drawCardVertical(ctx, spot, art, wPx, hPx, small) {
+  const types = spotTypes(spot);
+  const typeColor = TYPE_COLORS[types[0]] || "#EE1515";
+  const name = (spot.pokeName || "Pokémon").toUpperCase();
+  const numStr = "#" + String(spot.dexNum).padStart(4, "0");
+  const bgHex = mixHex(typeColor, 0.78);
+  const inner = drawCardFrame(ctx, wPx, hPx, small, bgHex);
+  const pad = inner.pad;
+  const rowGap = small ? Math.round(pad * 0.7) : pad;
+
+  // Header: name left, number right. Shrink to fit.
+  let nameSize = Math.round(wPx * (small ? 0.065 : 0.071));
+  const gap = Math.round(nameSize * 0.5);
+  while (nameSize > 10 &&
+    estCapsWidth(name, nameSize) + estCapsWidth(numStr, nameSize) + gap > inner.w) {
+    nameSize -= 1;
+  }
+  const headerH = Math.round(nameSize * (small ? 1.15 : 1.25));
+  ctx.setFont(Font.boldSystemFont(nameSize));
+  ctx.setTextAlignedLeft();
+  ctx.setTextColor(new Color("#2B2B2B"));
+  ctx.drawTextInRect(name, new Rect(inner.x, inner.y, inner.w, headerH));
+  ctx.setTextAlignedRight();
+  ctx.setTextColor(new Color("#8A7B2E"));
+  ctx.drawTextInRect(numStr, new Rect(inner.x, inner.y, inner.w, headerH));
+
+  // Footer: type bubbles (left) + "SPOT n" (right). With two
+  // types the bubbles and spot text shrink together until
+  // the row fits.
+  const pillH = Math.round(wPx * (small ? 0.08 : 0.085));
+  let pillFont = Math.round(wPx * (small ? 0.043 : 0.044));
+  let spotFont = Math.round(wPx * (small ? 0.056 : 0.06));
+  const spotTxt = "SPOT " + spot.spotNum;
+  const pillGap = Math.round(pillH * 0.25);
+  const minPill = Math.round(pillFont * 0.7);
+  while (pillFont > minPill &&
+    pillsWidth(types, pillFont, pillGap) + gap + estCapsWidth(spotTxt, spotFont) > inner.w) {
+    pillFont -= 1;
+    spotFont = Math.max(pillFont + 2, spotFont - 1);
+  }
+  const footerY = inner.y + inner.h - pillH;
+  const pillW = drawTypePills(ctx, inner.x, footerY, types, pillH, pillFont, pillGap);
+  ctx.setFont(Font.boldSystemFont(spotFont));
+  ctx.setTextColor(new Color("#2B2B2B"));
+  if (types.length) {
+    ctx.setTextAlignedRight();
+    ctx.drawTextInRect(spotTxt,
+      new Rect(inner.x + pillW + gap, footerY + (pillH - spotFont) / 2 - 1,
+        inner.w - pillW - gap, spotFont + 4));
+  } else {
+    ctx.setTextAlignedLeft();
+    ctx.drawTextInRect(spotTxt,
+      new Rect(inner.x, footerY + (pillH - spotFont) / 2 - 1, inner.w, spotFont + 4));
+  }
+
+  // Art panel between header and footer.
+  const artX = inner.x, artW = inner.w;
+  const artY = inner.y + headerH + rowGap;
+  const artH = footerY - rowGap - artY;
+  if (art) {
+    const artPad = Math.round(wPx * (small ? 0.012 : 0.02));
+    const side = Math.min(artW - 2 * artPad, artH - 2 * artPad);
+    ctx.drawImageInRect(art, new Rect(
+      artX + (artW - side) / 2, artY + (artH - side) / 2, side, side));
+  } else {
+    // Artwork couldn't load: show the spot number big instead.
+    const big = Math.round(Math.min(artW, artH) * 0.4);
+    drawCenteredText(ctx, artX, artY, artW, artH, String(spot.spotNum),
+      Font.heavySystemFont(big), big, new Color("#2B2B2B"));
+  }
+}
+
+// Horizontal card (medium).
+function drawCardHorizontal(ctx, spot, art, wPx, hPx) {
+  const types = spotTypes(spot);
+  const typeColor = TYPE_COLORS[types[0]] || "#EE1515";
+  const name = (spot.pokeName || "Pokémon").toUpperCase();
+  const numStr = "#" + String(spot.dexNum).padStart(4, "0");
+  const bgHex = mixHex(typeColor, 0.78);
+  const inner = drawCardFrame(ctx, wPx, hPx, false, bgHex);
+  const pad = inner.pad;
+
+  const artW = Math.round(inner.w * 0.42);
+  const artH = inner.h;
+  if (art) {
+    const artPad = Math.round(wPx * 0.02);
+    const side = Math.min(artW - 2 * artPad, artH - 2 * artPad);
+    ctx.drawImageInRect(art, new Rect(
+      inner.x + (artW - side) / 2, inner.y + (artH - side) / 2, side, side));
+  } else {
+    const big = Math.round(Math.min(artW, artH) * 0.4);
+    drawCenteredText(ctx, inner.x, inner.y, artW, artH, String(spot.spotNum),
+      Font.heavySystemFont(big), big, new Color("#2B2B2B"));
+  }
+
+  const rx = inner.x + artW + pad;
+  const rw = inner.x + inner.w - rx;
+  let nameSize = Math.round(wPx * 0.055);
+  while (nameSize > 10 && estCapsWidth(name, nameSize) > rw) nameSize -= 1;
+  const numSize = Math.round(nameSize * 0.8);
+  const pillH = Math.round(wPx * 0.06);
+  let pillFont = Math.round(wPx * 0.038);
+  const pillGap = Math.round(pillH * 0.25);
+  while (pillFont > 10 && pillsWidth(types, pillFont, pillGap) > rw) pillFont -= 1;
+  const spotSize = Math.round(wPx * 0.05);
+  const rowGap = Math.round(pad * 0.6);
+  const contentH = nameSize + rowGap + numSize + rowGap +
+    (types.length ? pillH + rowGap : 0) + spotSize;
+  let y = inner.y + (inner.h - contentH) / 2;
+
+  ctx.setTextAlignedLeft();
+  ctx.setFont(Font.boldSystemFont(nameSize));
+  ctx.setTextColor(new Color("#2B2B2B"));
+  ctx.drawTextInRect(name, new Rect(rx, y, rw, nameSize + 4));
+  y += nameSize + rowGap;
+  ctx.setFont(Font.boldSystemFont(numSize));
+  ctx.setTextColor(new Color("#8A7B2E"));
+  ctx.drawTextInRect(numStr, new Rect(rx, y, rw, numSize + 4));
+  y += numSize + rowGap;
+  if (types.length) {
+    drawTypePills(ctx, rx, y, types, pillH, pillFont, pillGap);
+    y += pillH + rowGap;
+  }
+  ctx.setFont(Font.boldSystemFont(spotSize));
+  ctx.setTextColor(new Color("#2B2B2B"));
+  ctx.drawTextInRect("SPOT " + spot.spotNum, new Rect(rx, y, rw, spotSize + 4));
+}
+
+// The card image at the widget's pixel size, cached per spot.
+async function pokemonCardImage(spot, wPx, hPx, family) {
+  const cachePath = FM.joinPath(DIR,
+    "pokemon-card-" + CARD_VERSION + "-" + family + "-" + spot.spotNum + "-" + wPx + "x" + hPx + ".png");
+  if (FM.fileExists(cachePath)) {
+    const cached = FM.readImage(cachePath);
+    if (cached) return cached;
+  }
+  const art = await pokemonArtImage(spot.dexNum);
+
+  const ctx = new DrawContext();
+  ctx.size = new Size(wPx, hPx);
+  ctx.opaque = true;
+  ctx.respectScreenScale = false;
+  if (family === "medium") drawCardHorizontal(ctx, spot, art, wPx, hPx);
+  else drawCardVertical(ctx, spot, art, wPx, hPx, family === "small");
+
+  const img = ctx.getImage();
+  // Only cache a card with its artwork, so a failed download
+  // is retried on the next refresh.
+  if (art) { try { FM.writeImage(cachePath, img); } catch (e) {} }
+  return img;
+}
+
+// ---------- Widget ----------
+
+async function buildWidget(family) {
+  const fam = family || "small";
+  const w = new ListWidget();
+  w.url = runSelfURL();
+  const spot = loadSpot();
+
+  if (!spot) {
+    w.backgroundColor = new Color("#EE1515");
+    w.setPadding(14, 14, 14, 14);
+    w.addSpacer();
+    const t = w.addText("Where did I park?");
+    t.font = Font.boldSystemFont(15);
+    t.textColor = Color.white();
+    t.centerAlignText();
+    w.addSpacer(4);
+    const sub = w.addText("Tap to enter your spot number");
+    sub.font = Font.systemFont(11);
+    sub.textColor = new Color("#ffffff", 0.85);
+    sub.centerAlignText();
+    w.addSpacer();
+    return w;
+  }
+
+  // A spot saved by an older version only has its primary
+  // type: look up all its types once and save them.
+  if (!Array.isArray(spot.pokeTypes) && spot.dexNum) {
+    const poke = await fetchPokemon(spot.dexNum);
+    if (poke.types.length) {
+      spot.pokeTypes = poke.types;
+      try { FM.writeString(SPOT_PATH, JSON.stringify(spot)); } catch (e) {}
+    }
+  }
+
+  const small = fam === "small";
+  const panelW = small ? SMALL_PT : 364;
+  const panelH = fam === "medium" ? 170 : (small ? SMALL_PT : 382);
+  // 3x so the card is sharp on the phone's display.
+  const card = await pokemonCardImage(spot, panelW * 3, panelH * 3, fam);
+  w.setPadding(0, 0, 0, 0);
+  w.backgroundImage = card;
+  return w;
+}
+
+function fallbackWidget() {
+  const w = new ListWidget();
+  w.url = runSelfURL();
+  w.backgroundColor = new Color("#EE1515");
+  w.setPadding(14, 14, 14, 14);
+  const t = w.addText("Couldn't draw the card. Tap to enter your spot again.");
+  t.font = Font.semiboldSystemFont(12);
+  t.textColor = Color.white();
+  return w;
+}
+
+// ---------- In-app: ask for the spot number ----------
+
+async function simpleAlert(title, message) {
+  const a = new Alert();
+  a.title = title;
+  a.message = message;
+  a.addAction("OK");
+  await a.presentAlert();
+}
+
+// Reads the first number out of a typed spot: "25", "B12",
+// "Spot 25A" all give 25.
+function spotNumFromText(text) {
+  const m = (text || "").match(/(\d+)/);
+  return m ? parseInt(m[1], 10) : NaN;
+}
+
+async function askSpotNumber(current) {
+  while (true) {
+    const a = new Alert();
+    a.title = "Parking spot #";
+    a.message = "What spot number did you park in?";
+    a.addTextField("Spot #", "");
+    a.addAction("Save");
+    a.addCancelAction("Cancel");
+    const idx = await a.presentAlert();
+    if (idx !== 0) return null;
+    const n = spotNumFromText(a.textFieldValue(0).trim());
+    if (Number.isInteger(n) && n > 0) return n;
+    await simpleAlert("Hmm", "That doesn't look like a spot number. Try again.");
+  }
+}
+
+async function enterSpot() {
+  const spotNum = await askSpotNumber();
+  if (spotNum == null) return; // cancelled
+
+  const dexNum = dexNumForSpot(spotNum);
+  const poke = await fetchPokemon(dexNum);
+  await pokemonArtImage(dexNum); // pre-cache the artwork
+
+  saveSpot({
+    spotNum: spotNum,
+    dexNum: dexNum,
+    pokeName: poke.name,
+    pokeTypes: poke.types,
+    time: Date.now(),
+  });
+
+  // Show the new 2x2 card so you can see it saved.
+  const w = await buildWidget("small");
+  await w.presentSmall();
+}
+
+// ---------- Main ----------
+
+if (config.runsInWidget) {
+  let widget;
+  try {
+    widget = await buildWidget(config.widgetFamily);
+  } catch (e) {
+    widget = fallbackWidget();
+  }
+  Script.setWidget(widget);
+} else {
+  await enterSpot();
+}
+Script.complete();
